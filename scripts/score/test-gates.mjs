@@ -207,3 +207,73 @@ test('O — an empty roles array scores zero roles without crashing', () => {
   const results = runScorer([]);
   assert.deepEqual(results, [], 'an empty batch must produce an empty result, not an error and not a crash');
 });
+
+test('P — soft-sponsorship demotion: a strong composite with a Likely (not Proven) tier drops from Apply to Consider', () => {
+  const [r] = runScorer([{
+    ...strong, sponsorship: { p: 0.90, tier: 'Likely', source: 'record' },
+    liveness: { factor: 1 }, timeline: { factor: 1 },
+  }]);
+  // same voteSum as test A (0.57), same gates -- only the tier changed
+  assert.ok(Math.abs(r.composite - 0.57) < 0.001, `expected composite ~0.57 (same math as test A), got ${r.composite}`);
+  assert.equal(r.recommendation, 'Consider', 'a composite above the Apply threshold must still demote to Consider when sponsorship tier is Likely/Possible/Unknown, not Proven');
+  assert.match(r.reason, /soft spot/i);
+});
+
+test('Q — soft-timeline demotion: a strong composite with timeline below 0.6 (but above the 0.05 gate boundary) drops from Apply to Consider', () => {
+  const [r] = runScorer([{ ...strong, liveness: { factor: 1 }, timeline: { factor: 0.55 } }]);
+  // hand math: 0.57 * 0.55 = 0.3135 -- above apply_threshold 0.30, timeline 0.55 < 0.6 soft cutoff
+  assert.ok(Math.abs(r.composite - 0.3135) < 0.001, `expected composite ~0.3135, got ${r.composite}`);
+  assert.equal(r.recommendation, 'Consider', 'timeline between the gate boundary (0.05) and the soft cutoff (0.6) must demote an otherwise-Apply role to Consider');
+  assert.match(r.reason, /soft spot/i);
+});
+
+test('R — a non-sponsorship-needing profile is immune to the sponsorship-tier soft demotion, even with an Unknown tier', () => {
+  const usCitizenProfile = { authorization: 'US Citizen' };
+  const [r] = runScorer([{
+    role_id: 'citizen-strong-fit', company: 'Acme', title: 'Eng',
+    sponsorship: { p: 0.0, tier: 'Unknown', source: 'record' },
+    fit: { p: 1.0, source: 'model-judgment' },
+    liveness: { factor: 1 }, timeline: { factor: 1 },
+  }], usCitizenProfile);
+  // hand math: sponsorship weight zeroed by profile -> voteSum = 1.0*0.30 = 0.30 exactly
+  assert.ok(Math.abs(r.composite - 0.30) < 0.001, `expected composite ~0.30 (fit only), got ${r.composite}`);
+  assert.equal(r.recommendation, 'Apply', 'needsSponsor=false must short-circuit the soft-sponsorship-tier check entirely -- an Unknown tier must not demote a citizen profile');
+});
+
+test('S — a negative gate factor is treated as closed, same as zero', () => {
+  const [r] = runScorer([{ ...strong, liveness: { factor: -0.5 }, timeline: { factor: 1 } }]);
+  assert.equal(r.recommendation, 'Skip', 'a negative liveness factor must gate to Skip, same as an explicit zero');
+  assert.match(r.reason, /gated/i);
+  assert.match(r.reason, /liveness/i);
+  // documents a real reporting oddity: the raw composite is negative, not clamped to 0,
+  // even though the recommendation is correctly gated -- worth knowing if this JSON is
+  // ever displayed to a human without reading the recommendation field too.
+  assert.ok(r.composite < 0, `expected a negative raw composite (${r.composite}) despite the correct Skip recommendation -- the JSON is not clamped`);
+});
+
+test('T — two simultaneously degraded gates compound multiplicatively, dropping a role that would survive either gate alone', () => {
+  const [oneGateDown] = runScorer([{ ...strong, liveness: { factor: 0.6 }, timeline: { factor: 1 } }]);
+  const [bothGatesDown] = runScorer([{ ...strong, liveness: { factor: 0.6 }, timeline: { factor: 0.6 } }]);
+  assert.equal(oneGateDown.recommendation, 'Apply', 'one gate at 0.6 (with the other fully open) should still Apply -- composite 0.342');
+  assert.ok(Math.abs(bothGatesDown.composite - 0.2052) < 0.001, `expected 0.2052 (0.57 * 0.6 * 0.6), got ${bothGatesDown.composite}`);
+  assert.equal(bothGatesDown.recommendation, 'Consider', 'both gates at 0.6 simultaneously must compound to a lower composite than either alone, dropping Apply to Consider');
+});
+
+test('U — apply_threshold boundary is inclusive: composite exactly 0.30 still classifies as Apply', () => {
+  const [r] = runScorer([{
+    role_id: 'exact-threshold', company: 'Acme', title: 'Eng',
+    sponsorship: { p: 0.0, tier: 'Proven', source: 'record' },
+    fit: { p: 1.0, source: 'model-judgment' },
+    liveness: { factor: 1 }, timeline: { factor: 1 },
+  }]);
+  assert.ok(Math.abs(r.composite - 0.30) < 0.0001, `expected composite exactly 0.30, got ${r.composite}`);
+  assert.equal(r.recommendation, 'Apply', 'the apply_threshold comparison is >=, so a composite of exactly 0.30 must classify as Apply, not Consider');
+});
+
+test('V — sponsorship tier matching is case-insensitive: "LIKELY" demotes the same as "Likely"', () => {
+  const [r] = runScorer([{
+    ...strong, sponsorship: { p: 0.90, tier: 'LIKELY', source: 'record' },
+    liveness: { factor: 1 }, timeline: { factor: 1 },
+  }]);
+  assert.equal(r.recommendation, 'Consider', 'tier matching must lowercase before comparing against the soft-tier list, so "LIKELY" must demote exactly like "Likely" does in test P');
+});

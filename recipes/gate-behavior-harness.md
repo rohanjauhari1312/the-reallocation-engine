@@ -1,7 +1,7 @@
 ---
 status: RUNNABLE-SAMPLE
 todos_open: 3
-last_gate: "Verification gate — 15/15 tests pass against scripts/score/role-scorer.mjs; regression proof recorded in logs/RUN_LOG.md. 2026-08-08"
+last_gate: "Verification gate — 22/22 tests pass against scripts/score/role-scorer.mjs; regression proof recorded in logs/RUN_LOG.md. 2026-08-08"
 attestation: null
 recipe_version: 0.1.0
 ---
@@ -30,19 +30,31 @@ merging any PR that touches the scorer, or periodically as a regression
 check. It does not score real roles; it verifies the scorer's own
 arithmetic against hand-computed expected values.
 
-Beyond the core gate claim, the suite also covers seven adjacent edge
-cases discovered by deliberately probing paths the scorer's own code
-comments flag but nothing previously tested: profile-conditional
-sponsorship weighting, missing-field defaults, batch isolation across
-multiple roles, malformed-input handling, and — the one finding worth
-flagging to a future scorer maintainer directly — **gate factors outside
-`[0,1]` are not clamped or validated.** A liveness or timeline value of
-`1.5`, which should never occur if upstream feeds are well-formed but
-which nothing currently prevents, silently *inflates* the composite
-rather than being rejected. This is not a bug in the sense of contradicting
-documented behavior (the scorer never claims to validate its inputs), but
-it is a real, previously-unexamined trust boundary between this combiner
-and whatever computes `liveness.factor`/`timeline.factor` upstream.
+Beyond the core gate claim, the suite covers fourteen adjacent edge cases
+added in two passes, both discovered by deliberately probing paths the
+scorer's own code either flags in comments or implements silently:
+profile-conditional sponsorship weighting, missing-field defaults, batch
+isolation across multiple roles, malformed-input handling, negative and
+out-of-range gate factors, compounding of two simultaneously degraded
+gates, threshold boundaries (both the `0.05` gate boundary and the `0.30`
+apply threshold), and the **soft-demotion branches** (`softSponsor`,
+`softTimeline`) that drop an otherwise-Apply-worthy role to Consider —
+real recommendation logic that was previously entirely untested.
+
+Two findings are worth flagging beyond simple coverage. First: **gate
+factors outside `[0,1]` are not clamped or validated.** A liveness or
+timeline value of `1.5`, which should never occur if upstream feeds are
+well-formed but which nothing currently prevents, silently *inflates* the
+composite rather than being rejected. Second: **the two soft-demotion
+threshold checks compound with the gate math in a way a maintainer could
+easily miss** — two gates each individually strong enough to survive
+(`0.6`) compound to a lower composite than either alone, correctly
+demoting Apply to Consider on the real scorer, but under the exact
+gate-as-vote bug this recipe targets, that same input incorrectly stays
+Apply (see test T in the honest-run write-up) — a concrete, understandable
+demonstration of what the bug actually costs a user, not just an abstract
+arithmetic mismatch. Neither finding is a contradiction of documented
+behavior; both are real, previously-unexamined trust boundaries.
 
 ## Required Reads
 
@@ -63,7 +75,7 @@ Read before running:
 2. **Script-readiness gate.** The harness itself parses and Node's test
    runner is available.
    Test: `node --check scripts/score/test-gates.mjs && node -e "require('node:test')"`.
-3. **Verification gate.** All 15 assertions pass against the real,
+3. **Verification gate.** All 22 assertions pass against the real,
    unmodified scorer.
    Test: `npm run score:test-gates` — exit code 0, `# fail 0` in the summary line.
 4. **Regression-proof gate.** The harness must demonstrably fail when the
@@ -119,8 +131,10 @@ not the test suite — recorded here so it is not lost.
    this recipe), run the regression-proof procedure: patch a temporary
    copy of the scorer to replace the multiplicative gate with an additive
    one, run `SCORER_PATH=<tmp-copy> node scripts/score/test-gates.mjs`,
-   confirm tests B/C/D/E fail, delete the temporary copy, re-run against
-   the real scorer to confirm a clean pass.
+   confirm tests B/C/D/E/K/Q/S/T fail (eight tests now independently
+   detect this one regression, up from four in the original suite),
+   delete the temporary copy, re-run against the real scorer to confirm a
+   clean pass.
 
 ## Output Contract
 
@@ -140,7 +154,7 @@ is already human-readable without a translation layer.
 ## Verification Checks
 
 - `npm run score:test-gates` exits 0 and reports `# fail 0`.
-- Each of the 15 named assertions maps to one documented, real behavior in
+- Each of the 22 named assertions maps to one documented, real behavior in
   `role-scorer.mjs` (cited by line reference in the human card) — a
   passing test with no corresponding source-code claim is not evidence of
   anything and must not be added.

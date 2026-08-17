@@ -1,7 +1,7 @@
 ---
 status: RUNNABLE-SAMPLE
 todos_open: 0
-last_gate: "Verification gate — 15/15 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
+last_gate: "Verification gate — 22/22 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
 attestation: null
 recipe_version: 0.1.0
 ---
@@ -22,19 +22,28 @@ it breaking.
 
 ## What It Can Verify
 
-- That 15 specific, named claims about `role-scorer.mjs`'s current
+- That 22 specific, named claims about `role-scorer.mjs`'s current
   behavior hold, each traced to an exact line in the source (see
-  "Annotated commands" below) — the original 8 gate/vote/override claims
-  plus 7 added by auditing this card for its own coverage gaps: profile-
-  conditional weighting, missing-field defaults, out-of-range factors,
-  batch isolation, missing-vote silence, malformed input, and empty-batch
-  handling.
-- That the harness itself is capable of failing — proven twice by
-  deliberately breaking a temporary copy of the scorer: once against the
-  original 8-test suite (4 of 8 failed), once again against the grown
-  15-test suite (5 of 15 failed, gaining test K as an additional detector
-  of the same regression) — in both cases exactly the tests that probe
-  gate *values* failed, and no others.
+  "Annotated commands" below) — the original 8 gate/vote/override claims,
+  7 added in a first audit pass (profile-conditional weighting,
+  missing-field defaults, out-of-range factors, batch isolation,
+  missing-vote silence, malformed input, empty-batch handling), and 7
+  more added in a second pass specifically targeting the scorer's
+  **soft-demotion recommendation logic** — the `softSponsor`/`softTimeline`
+  branches that drop an otherwise-Apply-worthy role to Consider — plus
+  negative gate factors, compounding of two degraded gates, an exact
+  threshold boundary, and case-insensitive tier matching.
+- That the harness itself is capable of failing — proven three times by
+  deliberately breaking a temporary copy of the scorer against three
+  successive suite sizes: 4 of 8 failed (original), 5 of 15 failed (first
+  expansion, gaining test K), 8 of 22 failed (second expansion, gaining
+  tests Q, S, and T) — in every case exactly the tests that probe gate
+  *values* or their downstream soft-demotion logic failed, and no others.
+  Test T is the most concrete of the eight: under the bug, two gates each
+  individually strong enough to survive (`0.6`) compound on the real
+  scorer to correctly demote Apply → Consider, but under the bug that same
+  input incorrectly stays Apply — a real recommendation flip, not just a
+  wrong number in a JSON field.
 - The exact boundary behavior of the `gate_zero` constant (currently
   `0.05`) — a real edge case a human reviewing this scorer by eye could
   easily get wrong in either direction.
@@ -83,7 +92,7 @@ SCORER_PATH=/tmp/some-broken-copy.mjs node scripts/score/test-gates.mjs
 # outside the working tree and must never be committed.
 ```
 
-Each of the 8 assertions traces to a specific claim in
+Each of the 22 assertions traces to a specific claim in
 `scripts/score/role-scorer.mjs`:
 
 | Test | Traces to |
@@ -103,6 +112,13 @@ Each of the 8 assertions traces to a specific claim in
 | M (missing-vote silence) | Lines 71–74 (`push`) — a vote is omitted from the trace, not zero-valued, when its field is absent |
 | N (malformed JSON) | Line 167 (`JSON.parse`) — confirms the CLI's failure mode is a nonzero exit, not a silent bad output |
 | O (empty batch) | Line 171 — confirms `[]` in produces `[]` out |
+| P (soft-sponsorship demotion) | Lines 99–100, 104 (`softSponsor` check and its Consider path) |
+| Q (soft-timeline demotion) | Lines 101, 104 (`softTimeline = timeline < 0.6`) |
+| R (needsSponsor short-circuit) | Line 100 (`needsSponsor && tier && ...` — confirms the `&&` short-circuits correctly) |
+| S (negative gate factor) | Line 93 (`<=` comparison against a negative number) and line 90 (unclamped composite) |
+| T (compounding gates) | Line 89 (`gateProduct`) — the same multiplier proof as test E, at two simultaneous factors instead of one |
+| U (apply_threshold boundary) | Line 44 (`apply_threshold: 0.30`) and line 98 (`>=` comparison) |
+| V (case-insensitive tier) | Line 99 (`.toLowerCase()`) |
 
 ## What It Produces
 
@@ -112,7 +128,7 @@ writes its scorer-invocation fixtures and reads its output from a
 `fs.mkdtempSync` temporary directory that it creates and deletes itself,
 every run, regardless of pass or fail.
 
-## Failure Modes (6, exceeding the ≥4 minimum; including drift and contract-violation)
+## Failure Modes (7, exceeding the ≥4 minimum; including drift and contract-violation)
 
 1. **Drift.** If `role-scorer.mjs`'s composite formula, weights, or
    `gate_zero` threshold change for a legitimate reason (e.g., the
@@ -133,27 +149,31 @@ every run, regardless of pass or fail.
    reading the error text could misdiagnose a harmless CLI refactor as a
    safety-critical math bug.
 3. **Coverage gap / false confidence — CONFIRMED, not hypothetical, and
-   confirmed AGAIN after the suite grew.** A temporary broken copy of
+   confirmed AGAIN twice as the suite grew.** A temporary broken copy of
    `role-scorer.mjs` had its `role_quality` field-read changed to
    `push('role_quality', role.fit, SRC.record)` (silently reading the
-   wrong field). All 15 tests still passed, 15/15 — not just the original
-   8 — because `role_quality`'s weight defaults to `0.0`
-   (`CONFIG.weights.role_quality`), so the miscomputed vote contributes
-   `p × 0 = 0` regardless of which field it actually read. Growing the
-   suite from 8 to 15 tests, including several new ones (I–O below), did
-   NOT close this gap, because none of them populate `role_quality`
-   either — this is not a coverage-count problem, it is a structural one.
-   "15/15 passing" certifies exactly fifteen named claims, not the
+   wrong field). All tests still passed at every suite size tried — 8/8,
+   then 15/15, then 22/22 — because `role_quality`'s weight defaults to
+   `0.0` (`CONFIG.weights.role_quality`), so the miscomputed vote
+   contributes `p × 0 = 0` regardless of which field it actually read.
+   Growing the suite from 8 to 15 to 22 tests, including seven tests
+   specifically targeting previously-untested recommendation logic
+   (I–O, then P–V), did NOT close this gap, because none of them populate
+   `role_quality` either — this is not a coverage-count problem, it is a
+   structural one, and re-confirming it a second time after a second
+   expansion is stronger evidence of that than confirming it once.
+   "22/22 passing" certifies exactly twenty-two named claims, not the
    scorer's general correctness, and this specific blind spot is proof of
    that boundary, not a caveat to it. **Fix path, not yet implemented:**
    once `role_quality` carries nonzero weight (the open authorial decision
    in `DOMAIN.md` gap #3), a new test must exercise that vote's
    field-read specifically — tracked as an open DEV item in
    `gate-behavior-harness.md`, not silently deferred. This harness now
-   does cover — added directly in response to auditing this file for gaps
-   — multiple roles scored in one batch (test L), `applyProfile`'s
-   sponsorship-zeroing (test I), and malformed JSON input (test N), all of
-   which were named as untested in an earlier revision of this card.
+   covers — added across two audit passes — multiple roles scored in one
+   batch (test L), `applyProfile`'s sponsorship-zeroing (test I),
+   malformed JSON input (test N), and the soft-demotion recommendation
+   branches (tests P, Q, R), all of which were named as untested in
+   earlier revisions of this card.
 4. **Unclamped, out-of-range gate factors — a real, newly-found trust
    boundary, not a bug in the strict sense.** Test K feeds
    `liveness.factor: 1.5` — a value that should never occur if upstream
@@ -173,18 +193,34 @@ every run, regardless of pass or fail.
 5. **The regression-proof is a manual procedure, not a CI check.** Phase
    Gate 4 in the recipe requires a human to deliberately break a temporary
    copy of the scorer and confirm the harness actually fails on it. This
-   was done twice, by hand, at authoring time — once against the original
-   8-test suite, once again against the grown 15-test suite, both times
-   with the same qualitative result (see the worked-run write-up). Nothing
+   was done three times, by hand, at authoring time — against the
+   original 8-test suite, the grown 15-test suite, and the grown 22-test
+   suite, each time with the same qualitative result (see the worked-run
+   write-up). Nothing
    currently re-runs that procedure automatically on every future change
    to `test-gates.mjs` itself — if a future edit to the harness silently
    weakened an assertion (e.g., loosened `assert.equal` to `assert.ok`),
-   the 15/15-passing signal would keep looking healthy while actually
+   the 22/22-passing signal would keep looking healthy while actually
    testing less than before.
 6. **Boundary constants are hardcoded, not imported.** The harness's
-   expectation for the gate-boundary test (`0.05` / `0.051`) is written
-   as a literal in `test-gates.mjs`, matching `CONFIG.gate_zero` in
-   `role-scorer.mjs` by eye, not by importing the constant. If
-   `gate_zero` changes, test D silently starts asserting the *old*
-   boundary instead of failing loudly about a stale assumption — a subtler
-   version of failure mode 1, specific to this one test.
+   expectation for the gate-boundary test (`0.05` / `0.051`) and the
+   apply-threshold test (`0.30`) are written as literals in
+   `test-gates.mjs`, matching `CONFIG.gate_zero` and
+   `CONFIG.apply_threshold` in `role-scorer.mjs` by eye, not by importing
+   the constants. If either changes, tests D or U silently start asserting
+   the *old* boundary instead of failing loudly about a stale assumption —
+   a subtler version of failure mode 1, specific to these two tests.
+7. **The soft-demotion branches were a real, significant blind spot until
+   the second audit pass — worth naming even though it's now closed.**
+   For the first 15 tests, the `softSponsor`/`softTimeline` logic in
+   `scoreRole()` — the code path that decides whether a strong composite
+   actually becomes "Apply" or gets quietly demoted to "Consider" — was
+   never exercised at all. That's not a minor omission: it's the exact
+   business logic a hiring student would rely on to trust an "Apply"
+   recommendation. Test T's discovery (the gate-as-vote bug lets a
+   correctly-demotable role incorrectly stay "Apply") would have been
+   completely invisible without this second pass. The lesson generalizes:
+   a harness's first draft tends to cover the mechanism the author already
+   understood (the gates) and skip the mechanism they didn't think to
+   look for (the demotion logic) — closing that gap took a second,
+   deliberate audit of the source, not more tests of the same kind.
