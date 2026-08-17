@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import difflib
+import random
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -99,9 +100,21 @@ def read_csv(path: Path) -> list[dict[str, str]]:
 
 def write_csv(path: Path, rows: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(rows[0].keys()) if rows else []
+    # BUGFIX: fieldnames used to be derived from rows[0].keys() alone -- fine
+    # when every row has an identical key set, but a real DictWriter crash
+    # waiting to happen the moment any row can carry an extra, conditional
+    # field (e.g. fuzzy_approved_by, only present on name_fuzzy rows). Union
+    # every row's keys, preserving first-seen order, so mixed-shape rows
+    # never break the writer.
+    fieldnames: list[str] = []
+    seen = set()
+    for row in rows:
+        for key in row.keys():
+            if key not in seen:
+                seen.add(key)
+                fieldnames.append(key)
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, restval="")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -166,6 +179,8 @@ def resolve_company(
     by_fein: dict[str, list[dict[str, object]]],
     by_name: dict[str, list[dict[str, object]]],
     threshold: float,
+    allow_fuzzy: bool = False,
+    approved_by: str = "",
 ) -> dict[str, object]:
     sec_name = first_present(sec_row, SEC_NAME_COLUMNS)
     sec_fein = normalize_fein(first_present(sec_row, SEC_FEIN_COLUMNS))
@@ -209,6 +224,14 @@ def resolve_company(
             "lca_record_count": match["lca_record_count"],
         }
 
+    # SNICKERDOODLE P4: a gate is a hard stop cleared by a NAMED human, not a
+    # boolean flag. Fuzzy matching is the one join method here that can be
+    # wrong in a way that silently manufactures a false "Proven" sponsorship
+    # record -- so it must never run without both an explicit opt-in AND a
+    # named approver, logged into every row it produces.
+    if not allow_fuzzy:
+        return {**base, "match_method": "unknown_fuzzy_disabled"}
+
     choices = list(by_name.keys())
     fuzzy_match = fuzzy_extract_one(sec_normalized, choices)
     if fuzzy_match is not None:
@@ -223,12 +246,13 @@ def resolve_company(
                 "lca_employer_name": match["lca_employer_name"],
                 "lca_employer_fein": match["lca_employer_fein"],
                 "lca_record_count": match["lca_record_count"],
+                "fuzzy_approved_by": approved_by,
             }
 
     return base
 
 
-def write_audit(path: Path, rows: list[dict[str, object]], threshold: float) -> None:
+def write_audit(path: Path, rows: list[dict[str, object]], threshold: float, allow_fuzzy: bool, approved_by: str, fuzzy_sample_size: int = 0) -> None:
     total = len(rows)
     methods = defaultdict(int)
     for row in rows:
@@ -241,6 +265,14 @@ def write_audit(path: Path, rows: list[dict[str, object]], threshold: float) -> 
         "# Entity Resolution Audit",
         "",
         f"**Fuzzy threshold:** `{threshold}`",
+        f"**Fuzzy matching enabled this run:** `{allow_fuzzy}`" + (f" (approved by: {approved_by})" if allow_fuzzy else " -- BLOCKED, no --allow-fuzzy flag passed"),
+    ]
+    if allow_fuzzy and fuzzy_sample_size:
+        lines.append(
+            f"**Fuzzy pass scope:** deterministic sample of {fuzzy_sample_size:,} unmatched rows "
+            "(not the full unmatched set -- see the human card's performance failure mode)"
+        )
+    lines += [
         f"**Resolved SEC rows:** `{total:,}`",
         "",
         "| Match method | Rows | Share |",
@@ -256,8 +288,9 @@ def write_audit(path: Path, rows: list[dict[str, object]], threshold: float) -> 
             "",
             "- `fein_exact` is highest confidence.",
             "- `name_exact` is useful but should be sampled manually.",
-            "- `name_fuzzy` should be treated as review-required unless later validation proves the threshold is reliable.",
+            "- `name_fuzzy` should be treated as review-required unless later validation proves the threshold is reliable. Only present when `--allow-fuzzy` was passed with a named `--approved-by`.",
             "- `unknown` rows remain unmatched and should not be scored as proven sponsors.",
+            "- `unknown_fuzzy_disabled` rows had no FEIN or exact-name match and were NOT fuzzy-matched because this run did not pass `--allow-fuzzy` -- these are the rows a human sign-off could potentially rescue, not rows the pipeline has given up on.",
             "",
         ]
     )
@@ -270,21 +303,67 @@ def main() -> None:
     parser.add_argument("--lca", required=True, type=Path, help="Raw DOL/LCA CSV.")
     parser.add_argument("--output", required=True, type=Path, help="Output resolved CSV.")
     parser.add_argument("--threshold", type=float, default=0.88, help="Fuzzy match threshold from 0 to 1.")
+    parser.add_argument(
+        "--allow-fuzzy", action="store_true",
+        help="Enable fuzzy name matching. Requires --approved-by. Off by default -- SNICKERDOODLE P4: a gate needs a named human, not a flag alone.",
+    )
+    parser.add_argument("--approved-by", default="", help="Named human approving fuzzy matching for this run. Required if --allow-fuzzy is set.")
+    parser.add_argument(
+        "--fuzzy-sample-size", type=int, default=0,
+        help="If set with --allow-fuzzy, only run the (expensive, unbatched) fuzzy pass "
+             "against a deterministic random sample of this many rows that did not match "
+             "by FEIN or exact name, instead of the full unmatched set. 0 = no sampling, "
+             "run fuzzy matching against every unmatched row (slow at full scale -- see "
+             "the human card's failure modes).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for --fuzzy-sample-size.")
     args = parser.parse_args()
+
+    if args.allow_fuzzy and not args.approved_by.strip():
+        parser.error("--allow-fuzzy requires --approved-by \"<name>\" -- fuzzy matching may not run anonymously.")
 
     sec_rows = read_csv(args.sec)
     lca_rows = read_csv(args.lca)
     lca_entities = aggregate_lca_records(lca_rows)
     by_fein, by_name = build_indexes(lca_entities)
 
-    resolved = [
-        resolve_company(row, by_fein, by_name, args.threshold)
-        for row in sec_rows
-    ]
+    rows_to_resolve = sec_rows
+    if args.allow_fuzzy and args.fuzzy_sample_size:
+        # Two passes: resolve everyone safely (FEIN/exact-name only) first,
+        # then only spend the expensive fuzzy pass on a deterministic sample
+        # of what's left unmatched -- documented, not silently partial.
+        safe_resolved = [
+            resolve_company(row, by_fein, by_name, args.threshold, allow_fuzzy=False)
+            for row in sec_rows
+        ]
+        unmatched_rows = [
+            row for row, res in zip(sec_rows, safe_resolved)
+            if res["match_method"] == "unknown_fuzzy_disabled"
+        ]
+        rng = random.Random(args.seed)
+        sample_size = min(args.fuzzy_sample_size, len(unmatched_rows))
+        sampled = rng.sample(unmatched_rows, sample_size) if sample_size else []
+        sampled_ids = {id(r) for r in sampled}
+        print(
+            f"[fuzzy-sample-size] {len(unmatched_rows):,} rows unmatched by FEIN/exact-name; "
+            f"running the fuzzy pass against a deterministic seed={args.seed} sample of "
+            f"{sample_size:,} of them, not the full set."
+        )
+        resolved = []
+        for row, safe_row in zip(sec_rows, safe_resolved):
+            if id(row) in sampled_ids:
+                resolved.append(resolve_company(row, by_fein, by_name, args.threshold, True, args.approved_by))
+            else:
+                resolved.append(safe_row)
+    else:
+        resolved = [
+            resolve_company(row, by_fein, by_name, args.threshold, args.allow_fuzzy, args.approved_by)
+            for row in rows_to_resolve
+        ]
 
     write_csv(args.output, resolved)
     audit_path = args.output.with_name(f"{args.output.stem}-audit.md")
-    write_audit(audit_path, resolved, args.threshold)
+    write_audit(audit_path, resolved, args.threshold, args.allow_fuzzy, args.approved_by, args.fuzzy_sample_size)
     print(args.output)
     print(audit_path)
 
