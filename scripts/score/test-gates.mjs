@@ -28,14 +28,37 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCORER_PATH = process.env.SCORER_PATH || path.join(__dirname, 'role-scorer.mjs');
 
-function runScorer(roles) {
+function runScorer(roles, profile) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-harness-'));
   const inputPath = path.join(tmpDir, 'roles.json');
   fs.writeFileSync(inputPath, JSON.stringify(roles, null, 2));
-  execFileSync('node', [SCORER_PATH, inputPath, '--out-dir', tmpDir], { encoding: 'utf8' });
+  const args = [SCORER_PATH, inputPath, '--out-dir', tmpDir];
+  if (profile) {
+    const profilePath = path.join(tmpDir, 'profile.json');
+    fs.writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    args.push('--profile', profilePath);
+  }
+  execFileSync('node', args, { encoding: 'utf8' });
   const out = JSON.parse(fs.readFileSync(path.join(tmpDir, 'role-scores.json'), 'utf8'));
   fs.rmSync(tmpDir, { recursive: true, force: true });
   return out.roles;
+}
+
+function runScorerRaw(roleJsonText) {
+  // for malformed-input tests: write raw text (possibly invalid JSON) and
+  // capture stdout/stderr/exit code rather than assuming success.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-harness-raw-'));
+  const inputPath = path.join(tmpDir, 'roles.json');
+  fs.writeFileSync(inputPath, roleJsonText);
+  let result;
+  try {
+    const stdout = execFileSync('node', [SCORER_PATH, inputPath, '--out-dir', tmpDir], { encoding: 'utf8' });
+    result = { ok: true, stdout, status: 0 };
+  } catch (e) {
+    result = { ok: false, stdout: e.stdout?.toString() || '', stderr: e.stderr?.toString() || '', status: e.status };
+  }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  return result;
 }
 
 const strong = {
@@ -113,4 +136,74 @@ test('H — an override with a documented reason does change the outcome, and th
   }]);
   assert.equal(r.recommendation, 'Apply', 'a documented override must change the final recommendation');
   assert.equal(r.machine_recommendation, 'Skip', 'the machine\'s original (gated) verdict must remain visible in the trace, not be overwritten');
+});
+
+test('I — profile-conditional weighting: a non-sponsorship-needing profile zeroes the sponsorship weight entirely', () => {
+  const usCitizenProfile = { authorization: 'US Citizen' };
+  const [withStrongSponsor] = runScorer(
+    [{ ...strong, liveness: { factor: 1 }, timeline: { factor: 1 } }],
+    usCitizenProfile
+  );
+  const [withZeroSponsor] = runScorer(
+    [{ ...strong, sponsorship: { p: 0.0, tier: 'None', source: 'record' }, liveness: { factor: 1 }, timeline: { factor: 1 } }],
+    usCitizenProfile
+  );
+  assert.equal(
+    withStrongSponsor.composite, withZeroSponsor.composite,
+    'once a profile does not need sponsorship, the sponsorship vote must contribute nothing -- strong and zero sponsorship must score identically'
+  );
+  // hand math: fit alone, weight 0.30 -> 0.85*0.30 = 0.255
+  assert.ok(Math.abs(withZeroSponsor.composite - 0.255) < 0.001, `expected ~0.255 (fit only), got ${withZeroSponsor.composite}`);
+});
+
+test('J — missing liveness/timeline fields default to an OPEN gate (factor=1), not a closed one', () => {
+  const [r] = runScorer([{
+    role_id: 'no-gates-declared', company: 'Acme', title: 'Eng',
+    sponsorship: { p: 0.90, tier: 'Proven', source: 'record' },
+    fit: { p: 0.85, source: 'model-judgment' },
+    // liveness and timeline entirely absent from the record
+  }]);
+  assert.equal(r.composite, 0.57, 'absent gate fields must default to factor=1 (open), matching the documented ?? 1 fallback -- NOT default to closed/zero');
+  assert.equal(r.recommendation, 'Apply');
+});
+
+test('K — out-of-range gate factor (>1) is not clamped -- the scorer trusts its input, a real risk worth knowing about', () => {
+  const [r] = runScorer([{ ...strong, liveness: { factor: 1.5 }, timeline: { factor: 1 } }]);
+  // hand math: 0.57 * 1.5 = 0.855 -- an out-of-range upstream value inflates the composite silently
+  assert.ok(Math.abs(r.composite - 0.855) < 0.001, `expected 0.855 (unclamped), got ${r.composite}`);
+  assert.ok(r.composite > 0.57, 'documents that the scorer does not validate factor is within [0,1] -- an upstream bug feeding liveness=1.5 would silently inflate every composite it touches');
+});
+
+test('L — multiple roles scored in one batch do not cross-contaminate', () => {
+  const results = runScorer([
+    { ...strong, role_id: 'role-A', liveness: { factor: 0 }, timeline: { factor: 1 } },   // should gate to Skip
+    { ...strong, role_id: 'role-B', liveness: { factor: 1 }, timeline: { factor: 1 } },   // should Apply
+  ]);
+  const a = results.find((r) => r.role_id === 'role-A');
+  const b = results.find((r) => r.role_id === 'role-B');
+  assert.equal(a.recommendation, 'Skip', 'role A gated by its own liveness=0 must not be affected by role B in the same batch');
+  assert.equal(b.recommendation, 'Apply', 'role B with healthy gates must not be affected by role A being gated in the same batch');
+  assert.notEqual(a.composite, b.composite, 'sanity: the two roles must not have been accidentally merged or overwritten');
+});
+
+test('M — a role missing the fit field entirely silently contributes zero from that vote, not an error', () => {
+  const [r] = runScorer([{
+    role_id: 'no-fit', company: 'Acme', title: 'Eng',
+    sponsorship: { p: 0.90, tier: 'Proven', source: 'record' },
+    // fit entirely absent
+    liveness: { factor: 1 }, timeline: { factor: 1 },
+  }]);
+  // hand math: sponsorship only, 0.90*0.35 = 0.315 -- below apply_threshold 0.30? no, 0.315 >= 0.30
+  assert.ok(Math.abs(r.composite - 0.315) < 0.001, `expected 0.315 (sponsorship only, fit silently missing), got ${r.composite}`);
+  assert.equal(r.trace.votes.find((v) => v.factor === 'fit'), undefined, 'a missing fit field must be silently absent from the vote trace, not present as a zero-value vote -- documents that "no fit assessment" and "fit assessed at zero" are indistinguishable in the output, a real ambiguity');
+});
+
+test('N — malformed JSON input fails loudly (nonzero exit), not silently', () => {
+  const result = runScorerRaw('{ this is not valid json ');
+  assert.notEqual(result.status, 0, 'malformed input must not exit 0 -- a silent success on garbage input would be far worse than a crash');
+});
+
+test('O — an empty roles array scores zero roles without crashing', () => {
+  const results = runScorer([]);
+  assert.deepEqual(results, [], 'an empty batch must produce an empty result, not an error and not a crash');
 });

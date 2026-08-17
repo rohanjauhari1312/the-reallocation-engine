@@ -1,7 +1,7 @@
 ---
 status: RUNNABLE-SAMPLE
 todos_open: 0
-last_gate: "Verification gate — 8/8 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
+last_gate: "Verification gate — 15/15 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
 attestation: null
 recipe_version: 0.1.0
 ---
@@ -16,10 +16,14 @@ taxonomy: `record` / `script-output` / `local-evidence` / `external-source`
 
 | Field / claim | Label | Source |
 |---|---|---|
-| `# pass 8 / # fail 0` (real scorer, first run) | **script-output** | `npm run score:test-gates`, actual terminal output, this run |
-| `# pass 4 / # fail 4` (broken copy) | **script-output** | `SCORER_PATH=<tmp> node scripts/score/test-gates.mjs`, actual terminal output |
-| Which 4 tests failed (B, C, D, E) | **script-output** | Same run, TAP `not ok` lines, not summarized from memory |
+| `# pass 15 / # fail 0` (real scorer, current suite) | **script-output** | `npm run score:test-gates`, actual terminal output, this run |
+| `# pass 4 / # fail 4` (broken copy, original 8-test suite) | **script-output** | `SCORER_PATH=<tmp> node scripts/score/test-gates.mjs`, actual terminal output, first pass |
+| `# pass 10 / # fail 5` (broken copy, grown 15-test suite) | **script-output** | Same procedure, re-run after the suite grew from 8 to 15 tests |
+| Which tests failed each time (B, C, D, E; then B, C, D, E, K) | **script-output** | Same runs, TAP `not ok` lines, not summarized from memory — test K joined the failure list because it independently probes gate arithmetic at a different factor value |
 | Test A's expected composite `0.57` | **model-inference**, cross-checked against script-output | Hand-derived from `CONFIG.weights` in `role-scorer.mjs` (`0.90×0.35 + 0.85×0.30`); the *assertion passing* against the real scorer's actual output is the script-output half of this claim |
+| Test K's expected composite `0.855` (liveness factor 1.5) | **model-inference**, cross-checked against script-output | Hand-derived (`0.57 × 1.5`); confirms the scorer does not clamp gate factors to `[0,1]` |
+| Test I's expected composite `0.255` (US-citizen profile, fit only) | **model-inference**, cross-checked against script-output | Hand-derived (`0.85 × 0.30`); confirms `applyProfile` zeroes the sponsorship weight for non-sponsorship profiles |
+| Test M's expected composite `0.315` (fit field absent) | **model-inference**, cross-checked against script-output | Hand-derived (`0.90 × 0.35`); confirms a missing vote is silently absent from the trace, not present as zero |
 | "Liveness/timeline are multiplicative gates" | **local-evidence** | `role-scorer.mjs` lines 6, 89–90 — the scorer's own header comment and formula, read directly, not inferred |
 | `gate_zero = 0.05` | **local-evidence** | `role-scorer.mjs` line 46, read directly |
 | `role_quality` weight is `[VERIFY]`, unpinned | **local-evidence** | `DOMAIN.md`, gap #3 entry, read directly — not this contribution's finding, cited from the existing record |
@@ -34,12 +38,14 @@ taxonomy: `record` / `script-output` / `local-evidence` / `external-source`
 
 | Number reported | Script | Record |
 |---|---|---|
-| 8 tests, 8 pass, 0 fail (real scorer) | `scripts/score/test-gates.mjs` via `npm run score:test-gates` | Terminal output, pasted verbatim in the honest-run write-up |
-| 8 tests, 4 pass, 4 fail (broken copy) | Same harness, `SCORER_PATH` pointed at a temporary broken copy | Terminal output, pasted verbatim in the honest-run write-up |
+| 15 tests, 15 pass, 0 fail (real scorer) | `scripts/score/test-gates.mjs` via `npm run score:test-gates` | Terminal output, pasted verbatim in the honest-run write-up |
+| 15 tests, 10 pass, 5 fail (broken copy, gate-as-vote bug) | Same harness, `SCORER_PATH` pointed at a temporary broken copy | Terminal output, pasted verbatim in the honest-run write-up |
+| 15 tests, 15 pass, 0 fail (broken copy, role_quality field-read bug) | Same harness, different temporary broken copy | Terminal output, pasted verbatim in the honest-run write-up — this is the confirmed blind spot, not a clean result |
 | Composite `0.57` (test A) | Hand arithmetic from `CONFIG.weights.sponsorship=0.35`, `CONFIG.weights.fit=0.30` | `role-scorer.mjs` lines 34–36; cross-checked against the scorer's own JSON output field `composite` in the same run |
+| Composite `0.855` (test K, factor 1.5) | Hand arithmetic, `0.57 × 1.5` | Same cross-check method |
 | Boundary `0.05` / `0.051` | `CONFIG.gate_zero` | `role-scorer.mjs` line 46 |
-| 45/45 recipes carry frontmatter (after fix) | `npm run doctor` | Terminal output, this session, after the two frontmatter fixes described below |
-| 135 files conform | `npm run verify` (`scripts/conformance.mjs`) | Terminal output, this session |
+| 47/47 recipes carry frontmatter (after fix) | `npm run doctor` | Terminal output, this session, after the frontmatter fixes described below |
+| 137 files conform | `npm run verify` (`scripts/conformance.mjs`) | Terminal output, this session |
 
 No number in this contribution's reports is asserted without one of the two columns above naming exactly where it came from.
 
@@ -50,11 +56,12 @@ No number in this contribution's reports is asserted without one of the two colu
 `npm run doctor`, run fresh this session, reports one flag:
 `search/resume.json` is git-tracked. This is **not** introduced by this
 contribution. Verified three ways: (1) `git log -- search/resume.json`
-shows the file's commits predate this branch (`contrib/gate-behavior-harness`)
-by six weeks; (2) `git status --short` on this branch shows this
-contribution's diff touches exactly `package.json`,
-`scripts/score/test-gates.mjs`, `recipes/gate-behavior-harness.md`,
-`recipes/gate-behavior-harness.card.md`, and this attestation file — never
+shows the file's commits predate this branch
+(`contrib/rohanjauhari-gate-behavior-harness`) by six weeks; (2) `git
+status --short` on this branch shows this contribution's diff touches
+exactly `package.json`, `scripts/score/test-gates.mjs`,
+`recipes/gate-behavior-harness.md`, `recipes/gate-behavior-harness.card.md`,
+this attestation file, and the honest-run write-up — never
 `search/resume.json` or anything under `data/ats/`; (3) `logs/RUN_LOG.md`'s
 2026-06-25 entry documents this file's tracking as a deliberate,
 gitignore-excepted decision for a separate, earlier course exercise
@@ -77,9 +84,14 @@ fully clean repo-wide (it is not, for a documented, pre-existing, unrelated
 reason); that the scorer's weights or thresholds are validated (they are
 explicitly out of scope, per the scorer's own `[VERIFY]` labels); that the
 regression-proof procedure is automated (it is manual, disclosed as an
-open DEV item in the recipe itself); or that 8 passing tests certify
+open DEV item in the recipe itself); or that 15 passing tests certify
 the scorer's general correctness (the human card names this directly as
-failure mode 3, "coverage gap / false confidence").
+failure mode 3, "coverage gap / false confidence" — a claim re-confirmed,
+not weakened, when the suite grew from 8 to 15 tests and the same blind
+spot remained). It also does not claim the newly-found unclamped-factor
+behavior (test K) is a defect — it is reported as a real, previously
+unexamined trust boundary, not overstated as a bug the scorer's own
+documentation contradicts.
 
 Gate passes: **yes, with the pre-existing exception named and traced
 above, not hidden.**

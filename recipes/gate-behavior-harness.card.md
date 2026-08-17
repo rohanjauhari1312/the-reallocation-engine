@@ -1,7 +1,7 @@
 ---
 status: RUNNABLE-SAMPLE
 todos_open: 0
-last_gate: "Verification gate — 8/8 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
+last_gate: "Verification gate — 15/15 tests pass against scripts/score/role-scorer.mjs. 2026-08-08"
 attestation: null
 recipe_version: 0.1.0
 ---
@@ -22,15 +22,26 @@ it breaking.
 
 ## What It Can Verify
 
-- That 8 specific, named claims about `role-scorer.mjs`'s current
+- That 15 specific, named claims about `role-scorer.mjs`'s current
   behavior hold, each traced to an exact line in the source (see
-  "Annotated commands" below).
-- That the harness itself is capable of failing — proven by deliberately
-  breaking a temporary copy of the scorer and watching 4 of 8 tests fail
-  in exactly the way the broken math predicts.
+  "Annotated commands" below) — the original 8 gate/vote/override claims
+  plus 7 added by auditing this card for its own coverage gaps: profile-
+  conditional weighting, missing-field defaults, out-of-range factors,
+  batch isolation, missing-vote silence, malformed input, and empty-batch
+  handling.
+- That the harness itself is capable of failing — proven twice by
+  deliberately breaking a temporary copy of the scorer: once against the
+  original 8-test suite (4 of 8 failed), once again against the grown
+  15-test suite (5 of 15 failed, gaining test K as an additional detector
+  of the same regression) — in both cases exactly the tests that probe
+  gate *values* failed, and no others.
 - The exact boundary behavior of the `gate_zero` constant (currently
   `0.05`) — a real edge case a human reviewing this scorer by eye could
   easily get wrong in either direction.
+- That out-of-range gate factors (e.g. `1.5`) are silently accepted and
+  inflate the composite, rather than being rejected — a real trust
+  boundary this scorer has with its upstream feeds, found by test K and
+  not previously documented anywhere in the repo.
 
 ## What It Cannot Verify
 
@@ -85,6 +96,13 @@ Each of the 8 assertions traces to a specific claim in
 | F (vote contrast) | Lines 80–81 (votes are summed, not gated) |
 | G (undocumented override) | Lines 116–119 |
 | H (documented override) | Lines 127 and 128 (`recommendation` vs `machine_recommendation`) |
+| I (profile-conditional weighting) | Lines 56–63 (`applyProfile` — sponsorship weight → 0 for non-sponsorship profiles) |
+| J (missing-field default) | Lines 83–84 (`num(role.liveness?.factor) ?? 1`) |
+| K (unclamped out-of-range factor) | Line 89 (`gateProduct`) — proves the multiplier accepts any numeric factor, not just `[0,1]` |
+| L (batch isolation) | Line 171 (`roles.map((r) => scoreRole(r, w, needsSponsor))`) — confirms no shared mutable state across roles |
+| M (missing-vote silence) | Lines 71–74 (`push`) — a vote is omitted from the trace, not zero-valued, when its field is absent |
+| N (malformed JSON) | Line 167 (`JSON.parse`) — confirms the CLI's failure mode is a nonzero exit, not a silent bad output |
+| O (empty batch) | Line 171 — confirms `[]` in produces `[]` out |
 
 ## What It Produces
 
@@ -94,7 +112,7 @@ writes its scorer-invocation fixtures and reads its output from a
 `fs.mkdtempSync` temporary directory that it creates and deletes itself,
 every run, regardless of pass or fail.
 
-## Failure Modes (≥4, including drift and contract-violation)
+## Failure Modes (6, exceeding the ≥4 minimum; including drift and contract-violation)
 
 1. **Drift.** If `role-scorer.mjs`'s composite formula, weights, or
    `gate_zero` threshold change for a legitimate reason (e.g., the
@@ -114,34 +132,56 @@ every run, regardless of pass or fail.
    regression in the TAP output. A human reading only "4 failures" without
    reading the error text could misdiagnose a harmless CLI refactor as a
    safety-critical math bug.
-3. **Coverage gap / false confidence — CONFIRMED, not hypothetical.** This
-   was tested directly, not just suspected: a temporary broken copy of
+3. **Coverage gap / false confidence — CONFIRMED, not hypothetical, and
+   confirmed AGAIN after the suite grew.** A temporary broken copy of
    `role-scorer.mjs` had its `role_quality` field-read changed to
    `push('role_quality', role.fit, SRC.record)` (silently reading the
-   wrong field). All 8 tests still passed, 8/8, because `role_quality`'s
-   weight defaults to `0.0` (`CONFIG.weights.role_quality`), so the
-   miscomputed vote contributes `p × 0 = 0` regardless of which field it
-   actually read — the bug is mathematically invisible to every current
-   fixture. "8/8 passing" certifies exactly eight named claims, not the
-   scorer's general correctness, and this specific blind spot is proof,
-   not a caveat. **Fix path, not yet implemented:** once `role_quality`
-   carries nonzero weight (the open authorial decision in `DOMAIN.md` gap
-   #3), a new test must exercise that vote's field-read specifically —
-   tracked as an open DEV item in `gate-behavior-harness.md`, not silently
-   deferred. This harness also does not test: multiple roles scored in one
-   batch, `applyProfile`'s sponsorship-zeroing for non-sponsorship
-   profiles, or malformed input (a `liveness` key present with no `factor`
-   field, versus absent entirely).
-4. **The regression-proof is a manual procedure, not a CI check.** Phase
+   wrong field). All 15 tests still passed, 15/15 — not just the original
+   8 — because `role_quality`'s weight defaults to `0.0`
+   (`CONFIG.weights.role_quality`), so the miscomputed vote contributes
+   `p × 0 = 0` regardless of which field it actually read. Growing the
+   suite from 8 to 15 tests, including several new ones (I–O below), did
+   NOT close this gap, because none of them populate `role_quality`
+   either — this is not a coverage-count problem, it is a structural one.
+   "15/15 passing" certifies exactly fifteen named claims, not the
+   scorer's general correctness, and this specific blind spot is proof of
+   that boundary, not a caveat to it. **Fix path, not yet implemented:**
+   once `role_quality` carries nonzero weight (the open authorial decision
+   in `DOMAIN.md` gap #3), a new test must exercise that vote's
+   field-read specifically — tracked as an open DEV item in
+   `gate-behavior-harness.md`, not silently deferred. This harness now
+   does cover — added directly in response to auditing this file for gaps
+   — multiple roles scored in one batch (test L), `applyProfile`'s
+   sponsorship-zeroing (test I), and malformed JSON input (test N), all of
+   which were named as untested in an earlier revision of this card.
+4. **Unclamped, out-of-range gate factors — a real, newly-found trust
+   boundary, not a bug in the strict sense.** Test K feeds
+   `liveness.factor: 1.5` — a value that should never occur if upstream
+   feeds (Ch.8's liveness detector) are well-formed — and the scorer
+   accepts it without complaint, producing a composite *higher* than the
+   same role with a normal `factor: 1`. `role-scorer.mjs` never claims to
+   validate its inputs are in `[0,1]`; this is not a contract violation by
+   the scorer's own documented scope ("this script COMBINES; it does not
+   compute the components"). But it is a real, previously-unexamined
+   dependency: this combiner trusts every upstream feed to already be
+   well-formed, with no defensive check of its own. If any future upstream
+   script (liveness, timeline, or a new feed) ever emits an out-of-range
+   number due to its own bug, this scorer will silently propagate and
+   amplify that bug rather than catching it. Not fixed here — flagged as
+   a candidate open DEV item for `role-scorer.mjs` itself, out of scope
+   for a pure test harness to resolve, but real enough to name.
+5. **The regression-proof is a manual procedure, not a CI check.** Phase
    Gate 4 in the recipe requires a human to deliberately break a temporary
    copy of the scorer and confirm the harness actually fails on it. This
-   was done once, by hand, at authoring time (see the worked-run
-   write-up). Nothing currently re-runs that procedure automatically on
-   every future change to `test-gates.mjs` itself — if a future edit to
-   the harness silently weakened an assertion (e.g., loosened `assert.equal`
-   to `assert.ok`), the 8/8-passing signal would keep looking healthy
-   while actually testing less than before.
-5. **Boundary constants are hardcoded, not imported.** The harness's
+   was done twice, by hand, at authoring time — once against the original
+   8-test suite, once again against the grown 15-test suite, both times
+   with the same qualitative result (see the worked-run write-up). Nothing
+   currently re-runs that procedure automatically on every future change
+   to `test-gates.mjs` itself — if a future edit to the harness silently
+   weakened an assertion (e.g., loosened `assert.equal` to `assert.ok`),
+   the 15/15-passing signal would keep looking healthy while actually
+   testing less than before.
+6. **Boundary constants are hardcoded, not imported.** The harness's
    expectation for the gate-boundary test (`0.05` / `0.051`) is written
    as a literal in `test-gates.mjs`, matching `CONFIG.gate_zero` in
    `role-scorer.mjs` by eye, not by importing the constant. If

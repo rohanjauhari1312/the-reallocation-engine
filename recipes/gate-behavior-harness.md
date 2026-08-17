@@ -1,7 +1,7 @@
 ---
 status: RUNNABLE-SAMPLE
-todos_open: 2
-last_gate: "Verification gate — 8/8 tests pass against scripts/score/role-scorer.mjs; regression proof recorded in logs/RUN_LOG.md. 2026-08-08"
+todos_open: 3
+last_gate: "Verification gate — 15/15 tests pass against scripts/score/role-scorer.mjs; regression proof recorded in logs/RUN_LOG.md. 2026-08-08"
 attestation: null
 recipe_version: 0.1.0
 ---
@@ -30,6 +30,20 @@ merging any PR that touches the scorer, or periodically as a regression
 check. It does not score real roles; it verifies the scorer's own
 arithmetic against hand-computed expected values.
 
+Beyond the core gate claim, the suite also covers seven adjacent edge
+cases discovered by deliberately probing paths the scorer's own code
+comments flag but nothing previously tested: profile-conditional
+sponsorship weighting, missing-field defaults, batch isolation across
+multiple roles, malformed-input handling, and — the one finding worth
+flagging to a future scorer maintainer directly — **gate factors outside
+`[0,1]` are not clamped or validated.** A liveness or timeline value of
+`1.5`, which should never occur if upstream feeds are well-formed but
+which nothing currently prevents, silently *inflates* the composite
+rather than being rejected. This is not a bug in the sense of contradicting
+documented behavior (the scorer never claims to validate its inputs), but
+it is a real, previously-unexamined trust boundary between this combiner
+and whatever computes `liveness.factor`/`timeline.factor` upstream.
+
 ## Required Reads
 
 Read before running:
@@ -49,7 +63,7 @@ Read before running:
 2. **Script-readiness gate.** The harness itself parses and Node's test
    runner is available.
    Test: `node --check scripts/score/test-gates.mjs && node -e "require('node:test')"`.
-3. **Verification gate.** All 8 assertions pass against the real,
+3. **Verification gate.** All 15 assertions pass against the real,
    unmodified scorer.
    Test: `npm run score:test-gates` — exit code 0, `# fail 0` in the summary line.
 4. **Regression-proof gate.** The harness must demonstrably fail when the
@@ -84,6 +98,15 @@ weight (the open authorial decision in `DOMAIN.md` gap #3), add a test
 that exercises that vote's field-read directly, the same way tests B/C/D/E
 exercise the gates.
 
+A third, newly-found gap in `role-scorer.mjs` itself (not this harness):
+test K shows gate factors outside `[0,1]` are accepted and silently
+inflate the composite rather than being validated or rejected. **[TODO: DEV]**
+— add input validation to `scoreRole()` (or to the upstream feeds that
+populate `liveness.factor`/`timeline.factor`) so an out-of-range value
+fails loudly instead of silently propagating. Out of scope for this
+harness to fix directly since it targets `role-scorer.mjs`'s own logic,
+not the test suite — recorded here so it is not lost.
+
 ## Workflow
 
 1. Confirm the scorer is unmodified (Phase Gate 1).
@@ -117,7 +140,7 @@ is already human-readable without a translation layer.
 ## Verification Checks
 
 - `npm run score:test-gates` exits 0 and reports `# fail 0`.
-- Each of the 8 named assertions maps to one documented, real behavior in
+- Each of the 15 named assertions maps to one documented, real behavior in
   `role-scorer.mjs` (cited by line reference in the human card) — a
   passing test with no corresponding source-code claim is not evidence of
   anything and must not be added.
